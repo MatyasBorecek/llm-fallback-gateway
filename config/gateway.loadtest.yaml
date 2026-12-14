@@ -1,0 +1,31 @@
+# Mock-only configuration for local measurements; no keys, no network.
+providers:
+  mock:
+    type: mock
+    models: [mock-1]
+    first_token_ms: 200
+    jitter_ms: 50
+    tokens: 50
+    inter_token_ms: 20
+  flaky:
+    type: mock
+    models: [mock-1]
+    first_token_ms: 200
+    tokens: 50
+    inter_token_ms: 20
+    error_rate: 0.2
+    error_kind: server_error
+
+profiles:
+  mock:
+    deadline_s: 10
+    chain:
+      - { target: mock/mock-1, timeout_s: 5 }
+  flaky:
+    deadline_s: 10
+    chain:
+      - { target: flaky/mock-1, timeout_s: 5 }
+      - { target: mock/mock-1, timeout_s: 5 }
+
+rate_limits:
+  default: { requests_per_minute: 600000, burst: 10000 }

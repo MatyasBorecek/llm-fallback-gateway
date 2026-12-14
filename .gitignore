@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+# Tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Secrets and local state (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+kubeconfig*
+*.tfstate*
+.terraform/
+requirements-audit.txt
+
+# Local gateway config with real values
+config/gateway.local.yaml
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
