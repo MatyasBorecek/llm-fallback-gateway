@@ -15,10 +15,12 @@ import hmac
 import re
 from dataclasses import dataclass
 
+from llm_gateway.config import ConfigError
+
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
-class AuthConfigError(ValueError):
+class AuthConfigError(ConfigError, ValueError):
     """GATEWAY_API_KEYS cannot be parsed."""
 
 
@@ -44,6 +46,7 @@ def hash_token(token: str) -> str:
 def parse_api_keys(raw: str) -> list[TokenEntry]:
     entries: list[TokenEntry] = []
     names: set[str] = set()
+    digests: dict[str, str] = {}
     for chunk in raw.split(";"):
         part = chunk.strip()
         if not part:
@@ -60,10 +63,16 @@ def parse_api_keys(raw: str) -> list[TokenEntry]:
             raise AuthConfigError(f"token name {name!r} is empty or duplicated")
         if not _HEX64.match(digest):
             raise AuthConfigError(f"token {name!r}: hash must be 64 hex characters")
+        if digest in digests:
+            raise AuthConfigError(
+                f"tokens {digests[digest]!r} and {name!r} have the same hash; "
+                "each token needs its own"
+            )
         allowed = frozenset(p.strip() for p in profiles.split("|") if p.strip())
         if not limit or not allowed:
             raise AuthConfigError(f"token {name!r}: rate limit and profiles must not be empty")
         names.add(name)
+        digests[digest] = name
         entries.append(TokenEntry(name, digest, limit, allowed))
     return entries
 

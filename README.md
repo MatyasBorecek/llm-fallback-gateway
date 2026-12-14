@@ -4,8 +4,8 @@ A small HTTP gateway in Python (FastAPI) that exposes an OpenAI-compatible
 `POST /v1/chat/completions` endpoint and forwards each request to one of several language-model
 providers. A *profile* names an ordered chain of `provider/model` targets; when a target is
 unavailable (timeout, connection error, rate limit, 5xx, auth error, broken response) the gateway
-moves on to the next one. A per-provider circuit breaker stops sending traffic to a provider that
-keeps failing.
+moves on to the next one. A circuit breaker per target (`provider/model`) stops sending traffic to
+a target that keeps failing.
 
 It is a compact reference project, not a full platform. See [Limitations](#limitations).
 
@@ -20,16 +20,18 @@ Everything listed here is implemented and covered by the automated tests in `tes
 - **Profiles and fallback**: `model: "profile:<name>"` walks the profile's chain until one target
   answers. Each target has its own timeout; the whole profile has a deadline.
   `model: "<provider>/<model>"` calls one target directly.
-- **Circuit breaker** per provider: opens after N consecutive failures, lets one probe request
-  through after a cool-down, closes on success.
+- **Circuit breaker** per target (`provider/model`): opens after N consecutive failures, lets one
+  probe request through after a cool-down, closes when the probe succeeds. Late results of requests
+  admitted before the circuit changed state are ignored.
 - **Three provider adapters**:
   - `openai_compat`: any OpenAI-style `/chat/completions` API (e.g. Mistral, or a local Ollama
     server running an open-weight model).
   - `anthropic`: the Anthropic Messages API, translated to and from the OpenAI format.
   - `mock`: configurable latency, token count, error rate and error kind; used by tests and for
     local runs without keys.
-- **`GET /v1/models`**: profiles, targets and their state (enabled/disabled, circuit state) visible
-  to the calling token.
+- **`GET /v1/models`**: profiles, targets and their state (enabled/disabled, circuit state). A token
+  limited to some profiles sees only those profiles and the providers, models and circuits in
+  their chains; a `*` token sees everything.
 - **Auth**: bearer tokens; the gateway stores only SHA-256 hashes and compares them in constant
   time. Each token has a rate-limit class and a list of allowed profiles.
 - **Rate limiting**: in-memory token bucket per token, `429` with `Retry-After`.
@@ -124,8 +126,9 @@ rate_limits:
 direct_deadline_s: 30
 ```
 
-The file is validated at startup: unknown keys, unknown providers or models in a chain, and
-invalid values are rejected. Model IDs in the example are examples; check them against each
+The file is validated at startup: unknown keys, unknown providers or models in a chain, a
+`base_url` that is not an `http(s)://host` URL, profile names that are empty or contain whitespace,
+`|`, `;` or `:` (they could not be granted in a token entry), and invalid values are rejected. Model IDs in the example are examples; check them against each
 provider's current model list.
 
 Environment variables (prefix `GATEWAY_`):
@@ -142,7 +145,8 @@ Environment variables (prefix `GATEWAY_`):
 `GATEWAY_API_KEYS` holds `;`-separated entries `name:sha256hex:rate_limit:profiles`, where
 `profiles` is `|`-separated or `*` (all profiles and direct `provider/model` targets).
 `scripts/hash_token.py <name> [rate_limit] [profiles]` generates a random token and prints its
-entry. Only the hash goes into the environment.
+entry. Only the hash goes into the environment. The gateway refuses to start when an entry names
+an unknown rate limit or profile, or when two entries share a name or a hash.
 
 ```
 GATEWAY_API_KEYS=dev:<sha256hex>:default:*;batch-job:<sha256hex>:batch:default|local-first
@@ -156,8 +160,8 @@ flowchart TD
     T1 -- no --> T2
     T1 -- yes --> C1[Call target 1<br/>with its timeout]
     C1 -- ok --> OK[Return answer<br/>X-Gateway-Provider]
-    C1 -- 400/404/413/422 --> E400[400 upstream_bad_request<br/>no fallback]
-    C1 -- timeout / connect / 429 / 5xx / auth / protocol --> T2{Target 2<br/>circuit closed?}
+    C1 -- 400/422 --> E400[400 upstream_bad_request<br/>no fallback]
+    C1 -- timeout / connect / 404 / 413 / 429 / 5xx / auth / protocol --> T2{Target 2<br/>circuit closed?}
     T2 -- yes --> C2[Call target 2] --> OK
     T2 -- no / failed --> TN[... last target]
     TN -- all failed --> E502[502 all_targets_failed]
@@ -166,12 +170,20 @@ flowchart TD
 ```
 
 - Upstream errors are classified as `timeout`, `connect`, `rate_limited`, `server_error`, `auth`,
-  `bad_request` or `protocol`. HTTP 429 → `rate_limited`; 401, 402 and 403 → `auth`;
-  408 → `timeout`; 400, 404, 413, 422 → `bad_request`; ≥ 500 → `server_error`.
+  `bad_request`, `not_found`, `too_large`, `local_overload` or `protocol`. HTTP 429 →
+  `rate_limited`; 401, 402 and 403 → `auth`; 408 → `timeout`; 400 and 422 → `bad_request`;
+  404 → `not_found`; 413 → `too_large`; ≥ 500 → `server_error`. A full local connection pool
+  (`httpx.PoolTimeout`) → `local_overload`.
 - `bad_request` does not fall back: the same request would fail elsewhere too.
-- `rate_limited` falls back but does not count towards the circuit breaker.
-- **Streaming** falls back only before the first content chunk has been sent. If a provider fails
-  mid-stream the gateway sends `event: error` with
+- `timeout`, `connect`, `server_error`, `auth` and `protocol` count towards the circuit breaker.
+  `rate_limited`, `not_found`, `too_large` and `local_overload` fall back without touching it:
+  they say something about this request or this gateway, not about the target's health.
+- When the profile deadline shortened a target's timeout and that shorter budget runs out, the
+  attempt is recorded as `deadline`, the circuit is not charged, and the gateway answers 504.
+- **Streaming** falls back only before the first chunk with content, a finish reason or usage.
+  Leading role-only chunks are held back and replayed once real content arrives, so an error or a
+  stall right after the role chunk still falls back. If a provider fails mid-stream, or the
+  gateway hits an unexpected error, it sends `event: error` with
   `{"error":{"type":"midstream_error",...}}` followed by `data: [DONE]`.
 - Responses carry `X-Gateway-Provider`, `X-Gateway-Model` and `X-Gateway-Attempts`;
   non-streaming bodies also include a `gateway` object with every attempt and its outcome.
@@ -205,7 +217,7 @@ Every error has the same body:
 | 429 | `rate_limited` | Token's rate limit exceeded (`Retry-After`) |
 | 502 | `all_targets_failed` | Every callable target failed |
 | 503 | `no_provider_available` | No target callable (disabled or circuit open) |
-| 504 | `deadline_exceeded` | Profile deadline exceeded |
+| 504 | `deadline_exceeded` | Profile deadline exceeded, or every tried target hit its own timeout |
 
 ## Endpoints
 
@@ -226,6 +238,7 @@ Every error has the same body:
 `gateway_stream_ttfb_seconds`, `gateway_overhead_seconds`, `gateway_upstream_requests_total`,
 `gateway_upstream_duration_seconds`, `gateway_fallbacks_total`, `gateway_circuit_state`,
 `gateway_rate_limited_total`, `gateway_inflight_requests`, `gateway_llm_tokens_total`.
+`gateway_fallbacks_total` counts a fallback only when the next target is actually called.
 
 ## Development
 

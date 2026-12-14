@@ -12,7 +12,7 @@ from typing import TypeVar
 
 from llm_gateway import metrics
 from llm_gateway.auth import TokenEntry
-from llm_gateway.circuit import STATE_GAUGE, CircuitBreaker, CircuitRegistry
+from llm_gateway.circuit import STATE_GAUGE, Admission, CircuitBreaker, CircuitRegistry
 from llm_gateway.config import GatewayConfig, split_target
 from llm_gateway.errors import GatewayError
 from llm_gateway.providers.base import (
@@ -31,6 +31,9 @@ T = TypeVar("T")
 
 PROFILE_PREFIX = "profile:"
 SKIPPED_OUTCOMES = frozenset({"disabled", "circuit_open"})
+DEADLINE_OUTCOME = "deadline"
+# A timer can fire a few ms early or late (about 15 ms on Windows); this much counts as "on time".
+TIMER_SLACK_S = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,10 +71,16 @@ class StreamHandle:
     route: Route
     target: Target
     attempts: list[Attempt]
-    first: ChatChunk
+    leading: list[ChatChunk]
     rest: AsyncIterator[ChatChunk]
     breaker: CircuitBreaker
+    ticket: Admission
     upstream_s: float
+
+    @property
+    def first(self) -> ChatChunk:
+        """The chunk whose id and creation time the whole stream shares."""
+        return self.leading[0]
 
 
 def tried_count(attempts: list[Attempt]) -> int:
@@ -120,8 +129,8 @@ class Router:
         async def call(p: Provider, t: Target, timeouts: Timeouts) -> ChatResponse:
             return await p.complete(req, t.model, timeouts)
 
-        response, target, attempts, upstream_s, breaker = await self._run(route, call)
-        breaker.record_success()
+        response, target, attempts, upstream_s, breaker, ticket = await self._run(route, call)
+        breaker.record_success(ticket)
         self._publish_state(target, breaker)
         response.model = target.name
         response.gateway = GatewayInfo(
@@ -133,34 +142,43 @@ class Router:
         return CompletionResult(response, target, attempts, upstream_s)
 
     async def open_stream(self, req: ChatRequest, route: Route) -> StreamHandle:
-        """Run the chain until a target delivers its first chunk; fallback ends there."""
+        """Run the chain until a target delivers its first content; fallback ends there.
+
+        Role-only chunks do not count as content. They are buffered, with a stall or error before
+        the first real chunk still falling back, and replayed to the client in order.
+        """
 
         async def call(
             p: Provider, t: Target, timeouts: Timeouts
-        ) -> tuple[ChatChunk, AsyncIterator[ChatChunk]]:
+        ) -> tuple[list[ChatChunk], AsyncIterator[ChatChunk]]:
             gen = p.stream(req, t.model, timeouts)
+            leading: list[ChatChunk] = []
             try:
-                first = await anext(gen)
-            except StopAsyncIteration:
-                raise UpstreamError(
-                    ErrorClass.PROTOCOL, "empty stream", provider=t.provider, model=t.model
-                ) from None
+                while True:
+                    try:
+                        chunk = await anext(gen)
+                    except StopAsyncIteration:
+                        raise UpstreamError(
+                            ErrorClass.PROTOCOL, "empty stream", provider=t.provider, model=t.model
+                        ) from None
+                    leading.append(chunk)
+                    if _has_payload(chunk):
+                        return leading, gen
             except BaseException:
                 await _aclose(gen)
                 raise
-            return first, gen
 
-        (first, gen), target, attempts, upstream_s, breaker = await self._run(route, call)
-        breaker.record_success()
+        (leading, gen), target, attempts, upstream_s, breaker, ticket = await self._run(route, call)
+        breaker.record_success(ticket)
         self._publish_state(target, breaker)
-        return StreamHandle(route, target, attempts, first, gen, breaker, upstream_s)
+        return StreamHandle(route, target, attempts, leading, gen, breaker, ticket, upstream_s)
 
     def stream_failed(self, handle: StreamHandle, err: UpstreamError) -> None:
         """Record an error that happened after the first chunk was already sent."""
         t = handle.target
         metrics.UPSTREAM_REQUESTS.labels(t.provider, t.model, "midstream_error").inc()
         if err.error_class in CIRCUIT_CLASSES:
-            handle.breaker.record_failure()
+            handle.breaker.record_failure(handle.ticket)
             self._publish_state(t, handle.breaker)
         log.warning(
             "midstream_error",
@@ -171,20 +189,21 @@ class Router:
         self,
         route: Route,
         call: Callable[[Provider, Target, Timeouts], Awaitable[T]],
-    ) -> tuple[T, Target, list[Attempt], float, CircuitBreaker]:
+    ) -> tuple[T, Target, list[Attempt], float, CircuitBreaker, Admission]:
         attempts: list[Attempt] = []
         upstream_s = 0.0
         deadline_hit = False
+        last_failed: Target | None = None
         start = time.perf_counter()
-        targets = route.targets
-        for i, target in enumerate(targets):
+        for target in route.targets:
             entry = self.registry.get(target.provider)
             if entry is None or entry.provider is None:
                 attempts.append(Attempt(target=target.name, outcome="disabled"))
                 metrics.UPSTREAM_REQUESTS.labels(target.provider, target.model, "disabled").inc()
                 continue
             breaker = self.circuits.get(target.provider, target.model)
-            if not breaker.allow_request():
+            ticket = breaker.allow_request()
+            if ticket is None:
                 attempts.append(Attempt(target=target.name, outcome="circuit_open"))
                 metrics.UPSTREAM_REQUESTS.labels(
                     target.provider, target.model, "circuit_open"
@@ -193,11 +212,13 @@ class Router:
                 continue
             remaining = route.deadline_s - (time.perf_counter() - start)
             if remaining <= 0:
-                breaker.release()
+                breaker.release(ticket)
                 deadline_hit = True
                 break
             budget = min(target.timeout_s, remaining)
             timeouts = Timeouts(connect=min(2.0, budget), read=budget)
+            if last_failed is not None:
+                metrics.FALLBACKS.labels(route.label, last_failed.provider, target.provider).inc()
             t0 = time.perf_counter()
             try:
                 try:
@@ -222,42 +243,55 @@ class Router:
             except UpstreamError as err:
                 elapsed = time.perf_counter() - t0
                 upstream_s += elapsed
-                self._record_failure(route, targets, i, target, breaker, err, elapsed, attempts)
+                out_of_time = (
+                    err.error_class is ErrorClass.TIMEOUT
+                    and budget < target.timeout_s
+                    and elapsed >= budget - TIMER_SLACK_S
+                )
+                self._record_failure(target, breaker, ticket, err, elapsed, attempts, out_of_time)
+                if out_of_time:
+                    deadline_hit = True
+                    break
                 if err.error_class is ErrorClass.BAD_REQUEST:
                     raise GatewayError(
                         400, "upstream_bad_request", err.message, attempts=attempts
                     ) from None
+                last_failed = target
                 continue
             except BaseException:
-                breaker.release()
+                breaker.release(ticket)
                 raise
             elapsed = time.perf_counter() - t0
             upstream_s += elapsed
             attempts.append(Attempt(target=target.name, outcome="ok", ms=_ms(elapsed)))
             metrics.UPSTREAM_REQUESTS.labels(target.provider, target.model, "ok").inc()
             metrics.UPSTREAM_DURATION.labels(target.provider).observe(elapsed)
-            return result, target, attempts, upstream_s, breaker
+            return result, target, attempts, upstream_s, breaker, ticket
         raise self._exhausted(route, attempts, deadline_hit)
 
     def _record_failure(
         self,
-        route: Route,
-        targets: tuple[Target, ...],
-        index: int,
         target: Target,
         breaker: CircuitBreaker,
+        ticket: Admission,
         err: UpstreamError,
         elapsed: float,
         attempts: list[Attempt],
+        out_of_time: bool,
     ) -> None:
-        outcome = err.error_class.value
+        """Log one failed attempt.
+
+        A timeout that only happened because the profile deadline cut the budget short is the
+        deadline's doing, not the target's: it is reported as `deadline` and spares the circuit.
+        """
+        outcome = DEADLINE_OUTCOME if out_of_time else err.error_class.value
         attempts.append(Attempt(target=target.name, outcome=outcome, ms=_ms(elapsed)))
         metrics.UPSTREAM_REQUESTS.labels(target.provider, target.model, outcome).inc()
         metrics.UPSTREAM_DURATION.labels(target.provider).observe(elapsed)
-        if err.error_class in CIRCUIT_CLASSES:
-            breaker.record_failure()
+        if err.error_class in CIRCUIT_CLASSES and not out_of_time:
+            breaker.record_failure(ticket)
         else:
-            breaker.release()
+            breaker.release(ticket)
         self._publish_state(target, breaker)
         log.warning(
             "upstream_failed",
@@ -268,9 +302,6 @@ class Router:
                 "detail": err.message,
             },
         )
-        if err.error_class is not ErrorClass.BAD_REQUEST:
-            nxt = targets[index + 1].provider if index + 1 < len(targets) else "none"
-            metrics.FALLBACKS.labels(route.label, target.provider, nxt).inc()
 
     @staticmethod
     def _exhausted(route: Route, attempts: list[Attempt], deadline_hit: bool) -> GatewayError:
@@ -282,11 +313,18 @@ class Router:
                 "no target of the chain is available (disabled or circuit open)",
                 attempts=attempts,
             )
-        if deadline_hit or all(a.outcome == ErrorClass.TIMEOUT.value for a in tried):
+        if deadline_hit:
             return GatewayError(
                 504,
                 "deadline_exceeded",
                 f"no answer within the deadline of {route.deadline_s:g}s",
+                attempts=attempts,
+            )
+        if all(a.outcome == ErrorClass.TIMEOUT.value for a in tried):
+            return GatewayError(
+                504,
+                "deadline_exceeded",
+                "every tried target timed out within its own time limit",
                 attempts=attempts,
             )
         return GatewayError(
@@ -307,6 +345,13 @@ def count_tokens(provider: str, prompt: int, completion: int) -> None:
         metrics.LLM_TOKENS.labels(provider, "prompt").inc(prompt)
     if completion:
         metrics.LLM_TOKENS.labels(provider, "completion").inc(completion)
+
+
+def _has_payload(chunk: ChatChunk) -> bool:
+    """True once a chunk carries content, a finish reason or usage (not just the role)."""
+    return chunk.usage is not None or any(
+        c.delta.content or c.finish_reason is not None for c in chunk.choices
+    )
 
 
 def _ms(seconds: float) -> int:

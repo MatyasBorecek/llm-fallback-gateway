@@ -50,6 +50,9 @@ def create_app(
         cfg = config or load_config(s.config)
         tokens = parse_api_keys(s.api_keys)
         for t in tokens:
+            unknown = sorted(p for p in t.profiles if p != "*" and p not in cfg.profiles)
+            if unknown:
+                raise ConfigError(f"token {t.name!r}: unknown profile(s) {unknown}")
             if t.rate_limit not in cfg.rate_limits:
                 raise ConfigError(f"token {t.name!r}: unknown rate limit {t.rate_limit!r}")
         if not tokens:

@@ -89,7 +89,7 @@ async def test_mock_simulated_errors(kind: str, status: int) -> None:
 async def test_mock_unknown_model_and_timeouts() -> None:
     with pytest.raises(UpstreamError) as exc:
         await _mock().complete(req(), "other", T)
-    assert exc.value.error_class is ErrorClass.BAD_REQUEST
+    assert exc.value.error_class is ErrorClass.NOT_FOUND
     slow = _mock(first_token_ms=500)
     with pytest.raises(UpstreamError) as exc:
         await slow.complete(req(), "mock-1", Timeouts(connect=0.01, read=0.01))

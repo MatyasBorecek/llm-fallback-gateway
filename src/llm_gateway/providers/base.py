@@ -19,10 +19,15 @@ class ErrorClass(StrEnum):
     SERVER_ERROR = "server_error"
     AUTH = "auth"
     BAD_REQUEST = "bad_request"
+    NOT_FOUND = "not_found"
+    TOO_LARGE = "too_large"
+    LOCAL_OVERLOAD = "local_overload"
     PROTOCOL = "protocol"
 
 
-# Error classes after which the next target in the chain is tried.
+# Error classes after which the next target in the chain is tried. `not_found` and `too_large`
+# are specific to one target (model missing, context window too small), `local_overload` is the
+# gateway's own connection pool running dry; none of them says the target is unhealthy.
 FALLBACK_CLASSES = frozenset(ErrorClass) - {ErrorClass.BAD_REQUEST}
 # Error classes that count as a failure for the target's circuit breaker.
 CIRCUIT_CLASSES = frozenset(
@@ -89,7 +94,11 @@ def classify_status(status: int) -> ErrorClass:
         return ErrorClass.AUTH
     if status == 408:
         return ErrorClass.TIMEOUT
-    if status in (400, 404, 413, 422):
+    if status == 404:
+        return ErrorClass.NOT_FOUND
+    if status == 413:
+        return ErrorClass.TOO_LARGE
+    if status in (400, 422):
         return ErrorClass.BAD_REQUEST
     if status >= 500:
         return ErrorClass.SERVER_ERROR
@@ -98,6 +107,8 @@ def classify_status(status: int) -> ErrorClass:
 
 def classify_exception(exc: Exception) -> ErrorClass:
     """Map an httpx transport exception to an error class."""
+    if isinstance(exc, httpx.PoolTimeout):
+        return ErrorClass.LOCAL_OVERLOAD
     if isinstance(exc, httpx.TimeoutException):
         return ErrorClass.TIMEOUT
     if isinstance(exc, httpx.ConnectError):

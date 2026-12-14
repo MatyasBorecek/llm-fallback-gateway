@@ -2,18 +2,32 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_UNGRANTABLE = re.compile(r"[\s|;:]")
 DEFAULT_CONFIG_PATH = "/etc/llm-gateway/gateway.yaml"
 
 
 class ConfigError(Exception):
     """Configuration file is missing, unreadable or invalid."""
+
+
+def _check_base_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError as exc:
+        raise ValueError(f"base_url {url!r} is not a valid URL") from exc
+    if parts.scheme not in ("http", "https") or not host:
+        raise ValueError(f"base_url {url!r} must be an http:// or https:// URL with a host")
+    return url
 
 
 class _Strict(BaseModel):
@@ -46,6 +60,8 @@ class OpenAICompatProviderConfig(_Strict):
     api_key_env: str | None = None
     models: list[str] = Field(min_length=1)
 
+    _valid_url = field_validator("base_url")(_check_base_url)
+
 
 class AnthropicProviderConfig(_Strict):
     type: Literal["anthropic"]
@@ -54,6 +70,8 @@ class AnthropicProviderConfig(_Strict):
     api_version: str = "2023-06-01"
     default_max_tokens: int = Field(default=1024, ge=1)
     models: list[str] = Field(min_length=1)
+
+    _valid_url = field_validator("base_url")(_check_base_url)
 
 
 ProviderConfig = Annotated[
@@ -107,6 +125,11 @@ class GatewayConfig(_Strict):
             if "/" in name or ":" in name or not name:
                 raise ValueError(f"provider name {name!r} must not contain '/' or ':'")
         for pname, profile in self.profiles.items():
+            if not pname or _UNGRANTABLE.search(pname):
+                raise ValueError(
+                    f"profile name {pname!r} must not be empty or contain whitespace, "
+                    "'|', ';' or ':' (they separate fields in GATEWAY_API_KEYS)"
+                )
             for entry in profile.chain:
                 provider, model = split_target(entry.target)
                 if provider not in self.providers:

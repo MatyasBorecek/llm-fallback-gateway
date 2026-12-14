@@ -171,7 +171,7 @@ class OpenAICompatProvider:
             )
         except UpstreamError:
             raise
-        except (ValueError, TypeError, AttributeError) as exc:
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
             raise self._error(
                 ErrorClass.PROTOCOL, f"unreadable stream chunk: {exc}", model
             ) from exc

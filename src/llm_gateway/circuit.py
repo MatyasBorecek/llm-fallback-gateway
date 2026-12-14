@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from enum import StrEnum
 
 from llm_gateway.config import CircuitConfig
@@ -21,6 +22,19 @@ class CircuitState(StrEnum):
 STATE_GAUGE = {CircuitState.CLOSED: 0, CircuitState.HALF_OPEN: 1, CircuitState.OPEN: 2}
 
 
+@dataclass(frozen=True, slots=True)
+class Admission:
+    """Proof that `allow_request` let a request through.
+
+    It remembers the breaker generation (bumped on every state change) and whether the request is
+    the half-open probe. Outcomes reported with a ticket of an older generation are ignored, so a
+    request admitted before the circuit opened cannot free the probe or close the circuit.
+    """
+
+    generation: int
+    probe: bool
+
+
 class CircuitBreaker:
     """Opens after `failure_threshold` consecutive failures and stays open for `open_seconds`.
 
@@ -36,6 +50,7 @@ class CircuitBreaker:
         self._failures = 0
         self._opened_at = 0.0
         self._probe_in_flight = False
+        self._generation = 0
 
     @property
     def state(self) -> CircuitState:
@@ -46,38 +61,48 @@ class CircuitBreaker:
             return CircuitState.HALF_OPEN
         return self._state
 
-    def allow_request(self) -> bool:
+    def allow_request(self) -> Admission | None:
+        """Admit a request, or return None when the circuit refuses it."""
         state = self.state
         if state is CircuitState.CLOSED:
-            return True
+            return Admission(self._generation, probe=False)
         if state is CircuitState.HALF_OPEN and not self._probe_in_flight:
             self._state = CircuitState.HALF_OPEN
+            self._generation += 1
             self._probe_in_flight = True
-            return True
-        return False
+            return Admission(self._generation, probe=True)
+        return None
 
-    def record_success(self) -> None:
-        self._state = CircuitState.CLOSED
+    def record_success(self, ticket: Admission) -> None:
+        if ticket.generation != self._generation:
+            return
+        if ticket.probe:
+            self._state = CircuitState.CLOSED
+            self._generation += 1
+            self._probe_in_flight = False
         self._failures = 0
-        self._probe_in_flight = False
 
-    def record_failure(self) -> None:
-        self._probe_in_flight = False
-        if self._state is CircuitState.HALF_OPEN:
+    def record_failure(self, ticket: Admission) -> None:
+        if ticket.generation != self._generation:
+            return
+        if ticket.probe:
             self._open()
             return
         self._failures += 1
         if self._failures >= self.failure_threshold:
             self._open()
 
-    def release(self) -> None:
+    def release(self, ticket: Admission) -> None:
         """End a request whose outcome says nothing about the target's health."""
-        self._probe_in_flight = False
+        if ticket.generation == self._generation and ticket.probe:
+            self._probe_in_flight = False
 
     def _open(self) -> None:
         self._state = CircuitState.OPEN
+        self._generation += 1
         self._opened_at = self._clock()
         self._failures = 0
+        self._probe_in_flight = False
 
 
 class CircuitRegistry:

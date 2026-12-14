@@ -15,6 +15,7 @@ from tests.conftest import (
     LIMITED_TOKEN,
     TINY_TOKEN,
     ClientFactory,
+    admin_keys,
     auth,
     base_config,
     chat_body,
@@ -133,7 +134,7 @@ async def test_all_targets_failed(make_client: ClientFactory) -> None:
     cfg = base_config(
         profiles={"p": {"chain": [{"target": "bad/m1", "timeout_s": 1}]}},
     )
-    async with make_client(cfg) as c:
+    async with make_client(cfg, keys=admin_keys()) as c:
         r = await c.post(CHAT, json=chat_body("profile:p"), headers=auth())
     assert r.status_code == 502
     err = error_of(r)
@@ -154,7 +155,7 @@ async def test_disabled_provider_gives_503(make_client: ClientFactory) -> None:
         },
         profiles={"p": {"chain": [{"target": "remote/r1", "timeout_s": 1}]}},
     )
-    async with make_client(cfg) as c:
+    async with make_client(cfg, keys=admin_keys()) as c:
         r = await c.post(CHAT, json=chat_body("profile:p"), headers=auth())
         assert r.status_code == 503
         assert error_of(r)["type"] == "no_provider_available"
@@ -171,7 +172,7 @@ async def test_deadline_exceeded(make_client: ClientFactory) -> None:
         providers={"slow": mock(first_token_ms=2000)},
         profiles={"p": {"deadline_s": 0.2, "chain": [{"target": "slow/m1", "timeout_s": 5}]}},
     )
-    async with make_client(cfg) as c:
+    async with make_client(cfg, keys=admin_keys()) as c:
         r = await c.post(CHAT, json=chat_body("profile:p"), headers=auth())
     assert r.status_code == 504
     assert error_of(r)["type"] == "deadline_exceeded"
@@ -189,7 +190,7 @@ async def test_upstream_bad_request_is_not_retried(make_client: ClientFactory) -
             }
         },
     )
-    async with make_client(cfg) as c:
+    async with make_client(cfg, keys=admin_keys()) as c:
         r = await c.post(CHAT, json=chat_body("profile:p"), headers=auth())
     assert r.status_code == 400
     err = error_of(r)
@@ -250,7 +251,7 @@ async def test_stream_falls_back_before_first_chunk(make_client: ClientFactory) 
 
 async def test_stream_error_before_first_chunk_is_json(make_client: ClientFactory) -> None:
     cfg = base_config(profiles={"p": {"chain": [{"target": "bad/m1", "timeout_s": 1}]}})
-    async with make_client(cfg) as c:
+    async with make_client(cfg, keys=admin_keys()) as c:
         r = await c.post(CHAT, json=chat_body("profile:p", stream=True), headers=auth())
     assert r.status_code == 502
     assert error_of(r)["type"] == "all_targets_failed"
@@ -368,7 +369,7 @@ async def test_not_ready_without_enabled_provider(make_client: ClientFactory) ->
         "profiles": {"p": {"chain": [{"target": "remote/c", "timeout_s": 1}]}},
         "rate_limits": base_config()["rate_limits"],
     }
-    async with make_client(cfg) as c:
+    async with make_client(cfg, keys=admin_keys()) as c:
         r = await c.get("/readyz")
     assert r.status_code == 503
     assert r.json() == {"status": "not_ready"}

@@ -49,7 +49,7 @@ class MockProvider:
     def _check_model(self, model: str) -> None:
         if model not in self.cfg.models:
             raise UpstreamError(
-                ErrorClass.BAD_REQUEST,
+                ErrorClass.NOT_FOUND,
                 f"model {model!r} not found",
                 provider=self.name,
                 model=model,

@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from llm_gateway import metrics
 from llm_gateway.api.deps import GatewayDep, TokenDep
 from llm_gateway.errors import request_id_of
-from llm_gateway.providers.base import UpstreamError
+from llm_gateway.providers.base import ErrorClass, UpstreamError
 from llm_gateway.router import Router, StreamHandle, Target, count_tokens, tried_count
 from llm_gateway.schemas import Attempt, ChatChunk, ChatRequest, ChatResponse, ErrorBody
 from llm_gateway.sse import DONE, format_data, format_event, with_heartbeat
@@ -127,9 +127,10 @@ async def _sse(
     target = handle.target
     upstream_wait = handle.upstream_s
     try:
-        yield format_data(_chunk_json(handle.first, target, handle.first))
+        for lead in handle.leading:
+            yield format_data(_chunk_json(lead, target, handle.first))
+            _count(lead, target)
         metrics.STREAM_TTFB.labels(handle.route.label).observe(time.perf_counter() - start)
-        _count(handle.first, target)
         while True:
             t0 = time.perf_counter()
             try:
@@ -141,7 +142,17 @@ async def _sse(
             _count(chunk, target)
             yield format_data(_chunk_json(chunk, target, handle.first))
         yield DONE
-    except UpstreamError as err:
+    except Exception as exc:  # never let a bug end the stream without a terminal event
+        err = (
+            exc
+            if isinstance(exc, UpstreamError)
+            else UpstreamError(
+                ErrorClass.PROTOCOL,
+                f"unexpected {type(exc).__name__}: {exc}",
+                provider=target.provider,
+                model=target.model,
+            )
+        )
         router_.stream_failed(handle, err)
         yield format_event(
             "error",

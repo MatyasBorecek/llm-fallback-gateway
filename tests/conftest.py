@@ -29,6 +29,11 @@ def api_keys() -> str:
     )
 
 
+def admin_keys() -> str:
+    """Only the `*` token, for tests whose config replaces the default profiles."""
+    return f"admin:{hash_token(ADMIN_TOKEN)}:default:*"
+
+
 def mock(**kw: Any) -> dict[str, Any]:
     """A fast mock provider; keyword arguments override the defaults."""
     base: dict[str, Any] = {

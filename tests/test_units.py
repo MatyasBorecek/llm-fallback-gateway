@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from llm_gateway.auth import AuthConfigError, Authenticator, hash_token, parse_api_keys
-from llm_gateway.circuit import CircuitBreaker, CircuitRegistry, CircuitState
+from llm_gateway.circuit import Admission, CircuitBreaker, CircuitRegistry, CircuitState
 from llm_gateway.config import (
     CircuitConfig,
     ConfigError,
@@ -47,53 +47,68 @@ def test_breaker_opens_after_threshold_and_probes() -> None:
     clock = FakeClock()
     b = CircuitBreaker(failure_threshold=3, open_seconds=10, clock=clock)
     for _ in range(2):
-        assert b.allow_request()
-        b.record_failure()
+        ticket = b.allow_request()
+        assert ticket is not None
+        b.record_failure(ticket)
     assert b.state is CircuitState.CLOSED
-    b.record_failure()
+    ticket = b.allow_request()
+    assert ticket is not None
+    b.record_failure(ticket)
     assert b.state is CircuitState.OPEN
-    assert not b.allow_request()
+    assert b.allow_request() is None
 
     clock.now += 10
     assert b.state is CircuitState.HALF_OPEN
-    assert b.allow_request()  # the probe
-    assert not b.allow_request()  # only one probe at a time
-    b.record_success()
+    probe = b.allow_request()
+    assert probe is not None and probe.probe
+    assert b.allow_request() is None  # only one probe at a time
+    b.record_success(probe)
     assert b.state is CircuitState.CLOSED
-    assert b.allow_request()
+    assert b.allow_request() is not None
 
 
 def test_breaker_failed_probe_reopens() -> None:
     clock = FakeClock()
     b = CircuitBreaker(failure_threshold=1, open_seconds=5, clock=clock)
-    b.record_failure()
+    ticket = b.allow_request()
+    assert ticket is not None
+    b.record_failure(ticket)
     clock.now += 5
-    assert b.allow_request()
-    b.record_failure()
+    probe = b.allow_request()
+    assert probe is not None
+    b.record_failure(probe)
     assert b.state is CircuitState.OPEN
     clock.now += 4.9
-    assert not b.allow_request()
+    assert b.allow_request() is None
 
 
 def test_breaker_success_resets_count_and_release_frees_probe() -> None:
     clock = FakeClock()
     b = CircuitBreaker(failure_threshold=2, open_seconds=5, clock=clock)
-    b.record_failure()
-    b.record_success()
-    b.record_failure()
+
+    def admit() -> Admission:
+        ticket = b.allow_request()
+        assert ticket is not None
+        return ticket
+
+    b.record_failure(admit())
+    b.record_success(admit())
+    b.record_failure(admit())
     assert b.state is CircuitState.CLOSED
-    b.record_failure()
+    b.record_failure(admit())
     clock.now += 5
-    assert b.allow_request()
-    b.release()  # a neutral outcome, e.g. 429
-    assert b.allow_request()
+    b.release(admit())  # a neutral outcome, e.g. 429
+    assert b.allow_request() is not None
 
 
 def test_circuit_registry_keys_by_target() -> None:
     reg = CircuitRegistry(CircuitConfig(failure_threshold=1, open_seconds=1))
     assert reg.get("a", "m") is reg.get("a", "m")
     assert reg.get("a", "m") is not reg.get("a", "n")
-    reg.get("a", "m").record_failure()
+    breaker = reg.get("a", "m")
+    ticket = breaker.allow_request()
+    assert ticket is not None
+    breaker.record_failure(ticket)
     assert reg.states()[("a", "m")] is CircuitState.OPEN
 
 
@@ -130,8 +145,8 @@ def test_retry_after_header_rounds_up() -> None:
         (403, ErrorClass.AUTH),
         (408, ErrorClass.TIMEOUT),
         (400, ErrorClass.BAD_REQUEST),
-        (404, ErrorClass.BAD_REQUEST),
-        (413, ErrorClass.BAD_REQUEST),
+        (404, ErrorClass.NOT_FOUND),
+        (413, ErrorClass.TOO_LARGE),
         (422, ErrorClass.BAD_REQUEST),
         (500, ErrorClass.SERVER_ERROR),
         (529, ErrorClass.SERVER_ERROR),

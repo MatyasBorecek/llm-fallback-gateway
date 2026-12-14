@@ -43,7 +43,8 @@ _STREAM_ERROR_CLASSES = {
     "authentication_error": ErrorClass.AUTH,
     "permission_error": ErrorClass.AUTH,
     "invalid_request_error": ErrorClass.BAD_REQUEST,
-    "not_found_error": ErrorClass.BAD_REQUEST,
+    "not_found_error": ErrorClass.NOT_FOUND,
+    "request_too_large": ErrorClass.TOO_LARGE,
 }
 
 
@@ -165,41 +166,50 @@ class AnthropicProvider:
                 first = True
                 async for ev in parse_sse(resp.aiter_lines()):
                     obj = self._load(ev.data, model)
-                    kind = ev.event if ev.event != "message" else str(obj.get("type", ""))
-                    if kind == "message_start":
-                        usage_raw = (obj.get("message") or {}).get("usage") or {}
-                        input_tokens = int(usage_raw.get("input_tokens") or 0)
-                    elif kind == "content_block_delta":
-                        delta = obj.get("delta") or {}
-                        if delta.get("type") == "text_delta":
-                            text = delta.get("text")
-                            if not isinstance(text, str):
-                                raise self._error(
-                                    ErrorClass.PROTOCOL, "text_delta without text", model
+                    try:
+                        kind = ev.event if ev.event != "message" else str(obj.get("type", ""))
+                        if kind == "message_start":
+                            usage_raw = _obj(_obj(obj.get("message")).get("usage"))
+                            input_tokens = int(usage_raw.get("input_tokens") or 0)
+                        elif kind == "content_block_delta":
+                            delta = _obj(obj.get("delta"))
+                            if delta.get("type") == "text_delta":
+                                text = delta.get("text")
+                                if not isinstance(text, str):
+                                    raise self._error(
+                                        ErrorClass.PROTOCOL, "text_delta without text", model
+                                    )
+                                role = "assistant" if first else None
+                                first = False
+                                yield ChatChunk(
+                                    model=model,
+                                    choices=[
+                                        ChunkChoice(delta=ChunkDelta(role=role, content=text))
+                                    ],
                                 )
-                            role = "assistant" if first else None
-                            first = False
-                            yield ChatChunk(
-                                model=model,
-                                choices=[ChunkChoice(delta=ChunkDelta(role=role, content=text))],
+                        elif kind == "message_delta":
+                            reason = _obj(obj.get("delta")).get("stop_reason")
+                            finish = _STOP_REASONS.get(reason or "end_turn", "stop")
+                            output_tokens = int(_obj(obj.get("usage")).get("output_tokens") or 0)
+                            yield ChatChunk.text(
+                                model, None, finish, Usage.of(input_tokens, output_tokens)
                             )
-                    elif kind == "message_delta":
-                        reason = (obj.get("delta") or {}).get("stop_reason")
-                        finish = _STOP_REASONS.get(reason or "end_turn", "stop")
-                        output_tokens = int((obj.get("usage") or {}).get("output_tokens") or 0)
-                        yield ChatChunk.text(
-                            model, None, finish, Usage.of(input_tokens, output_tokens)
-                        )
-                    elif kind == "message_stop":
-                        stopped = True
-                        break
-                    elif kind == "error":
-                        err = obj.get("error") or {}
-                        cls = _STREAM_ERROR_CLASSES.get(
-                            str(err.get("type", "")), ErrorClass.SERVER_ERROR
-                        )
-                        raise self._error(cls, f"error event: {short_body(json.dumps(err))}", model)
-                    # ping, content_block_start/stop and unknown events are ignored.
+                        elif kind == "message_stop":
+                            stopped = True
+                            break
+                        elif kind == "error":
+                            err = _obj(obj.get("error"))
+                            cls = _STREAM_ERROR_CLASSES.get(
+                                str(err.get("type", "")), ErrorClass.SERVER_ERROR
+                            )
+                            raise self._error(
+                                cls, f"error event: {short_body(json.dumps(err))}", model
+                            )
+                        # ping, content_block_start/stop and unknown events are ignored.
+                    except (ValueError, TypeError, AttributeError) as exc:
+                        raise self._error(
+                            ErrorClass.PROTOCOL, f"unreadable stream event: {exc}", model
+                        ) from exc
                 if not stopped:
                     raise self._error(
                         ErrorClass.PROTOCOL, "stream ended without message_stop", model
@@ -219,3 +229,12 @@ class AnthropicProvider:
         if not isinstance(obj, dict):
             raise self._error(ErrorClass.PROTOCOL, "stream event is not an object", model)
         return obj
+
+
+def _obj(value: Any) -> dict[str, Any]:
+    """An event field that must be an object (or absent); anything else is a protocol error."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError(f"expected an object, got {type(value).__name__}")
+    return value

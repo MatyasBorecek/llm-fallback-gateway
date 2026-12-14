@@ -34,7 +34,7 @@
             "title": "Ms"
           },
           "outcome": {
-            "description": "`ok`, an error class, `disabled` or `circuit_open`.",
+            "description": "`ok`, an error class, `disabled`, `circuit_open` or `deadline`.",
             "title": "Outcome",
             "type": "string"
           },

@@ -59,7 +59,9 @@ class Usage(BaseModel):
 
 class Attempt(BaseModel):
     target: str
-    outcome: str = Field(description="`ok`, an error class, `disabled` or `circuit_open`.")
+    outcome: str = Field(
+        description="`ok`, an error class, `disabled`, `circuit_open` or `deadline`."
+    )
     ms: int | None = None
 
 
