@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from llm_gateway.auth import hash_token
 from llm_gateway.config import Settings, parse_config
@@ -103,6 +104,40 @@ def chunk_payloads(text: str) -> list[dict[str, Any]]:
 
 
 ClientFactory = Callable[..., Any]
+AppFactory = Callable[..., Any]
+
+
+@asynccontextmanager
+async def _running_app(
+    config: dict[str, Any] | None,
+    env: dict[str, str] | None,
+    keys: str | None,
+    **settings: Any,
+) -> AsyncIterator[FastAPI]:
+    cfg_settings = Settings(
+        api_keys=api_keys() if keys is None else keys, log_level="WARNING", **settings
+    )
+    app = create_app(cfg_settings, parse_config(config or base_config()), env=env or {})
+    async with app.router.lifespan_context(app):
+        yield app
+
+
+@pytest.fixture
+def make_app() -> AppFactory:
+    """Like `make_client`, but yields the app itself, for tests that drive raw ASGI."""
+
+    @asynccontextmanager
+    async def factory(
+        config: dict[str, Any] | None = None,
+        *,
+        env: dict[str, str] | None = None,
+        keys: str | None = None,
+        **settings: Any,
+    ) -> AsyncIterator[FastAPI]:
+        async with _running_app(config, env, keys, **settings) as app:
+            yield app
+
+    return factory
 
 
 @pytest.fixture
@@ -114,14 +149,17 @@ def make_client() -> ClientFactory:
         env: dict[str, str] | None = None,
         keys: str | None = None,
         stream_ping_s: float = 15.0,
+        stream_early_headers: bool = False,
+        stream_max_s: float = 600.0,
     ) -> AsyncIterator[httpx.AsyncClient]:
-        settings = Settings(
-            api_keys=api_keys() if keys is None else keys,
+        async with _running_app(
+            config,
+            env,
+            keys,
             stream_ping_s=stream_ping_s,
-            log_level="WARNING",
-        )
-        app = create_app(settings, parse_config(config or base_config()), env=env or {})
-        async with app.router.lifespan_context(app):
+            stream_early_headers=stream_early_headers,
+            stream_max_s=stream_max_s,
+        ) as app:
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://gw") as client:
                 yield client

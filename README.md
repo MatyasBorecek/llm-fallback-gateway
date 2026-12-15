@@ -16,7 +16,9 @@ Everything listed here is implemented and covered by the automated tests in `tes
 - **OpenAI-compatible chat API**: `POST /v1/chat/completions` with `model`, `messages`,
   `temperature`, `max_tokens`, `stream`. Unknown OpenAI fields are ignored.
 - **Streaming** with Server-Sent Events (`stream: true`), OpenAI chunk format, `data: [DONE]`
-  terminator and a `: ping` comment every `GATEWAY_STREAM_PING_S` seconds while waiting.
+  terminator, a `: ping` comment every `GATEWAY_STREAM_PING_S` seconds while waiting and a
+  maximum stream duration (`GATEWAY_STREAM_MAX_S`). Optional early headers
+  (`GATEWAY_STREAM_EARLY_HEADERS`) keep the connection alive while the fallback chain is walked.
 - **Profiles and fallback**: `model: "profile:<name>"` walks the profile's chain until one target
   answers. Each target has its own timeout; the whole profile has a deadline.
   `model: "<provider>/<model>"` calls one target directly.
@@ -139,6 +141,8 @@ Environment variables (prefix `GATEWAY_`):
 | `GATEWAY_API_KEYS` | empty | Token entries, see below |
 | `GATEWAY_LOG_LEVEL` | `INFO` | Log level |
 | `GATEWAY_STREAM_PING_S` | `15` | Interval of SSE `: ping` comments |
+| `GATEWAY_STREAM_EARLY_HEADERS` | `false` | Start the SSE response before any target answered (see Streaming below) |
+| `GATEWAY_STREAM_MAX_S` | `600` | Maximum duration of one stream in seconds, measured from request start |
 
 ### Tokens
 
@@ -185,7 +189,18 @@ flowchart TD
   stall right after the role chunk still falls back. If a provider fails mid-stream, or the
   gateway hits an unexpected error, it sends `event: error` with
   `{"error":{"type":"midstream_error",...}}` followed by `data: [DONE]`.
-- Responses carry `X-Gateway-Provider`, `X-Gateway-Model` and `X-Gateway-Attempts`;
+- A stream that runs longer than `GATEWAY_STREAM_MAX_S` (counted from request start) is closed
+  upstream and ends with `event: error` of type `stream_max_duration`, then `data: [DONE]`. This
+  does not count against the circuit breaker; it is recorded in `gateway_upstream_requests_total`
+  with outcome `stream_max_duration`.
+- By default a streaming response starts only after a target sent its first chunk, so a failed
+  chain still gets a real HTTP status (502/503/504/400). With `GATEWAY_STREAM_EARLY_HEADERS=true`
+  the gateway answers 200 at once and sends `: ping` comments while it walks the chain. The
+  `X-Gateway-*` headers are then not sent, and a chain failure arrives as `event: error` with the
+  usual error body plus `status` (the HTTP code it would have had), followed by `data: [DONE]`.
+  Errors found before the chain is walked (401, 403, 404, 422, 429) keep their HTTP status.
+- Responses carry `X-Gateway-Provider`, `X-Gateway-Model` and `X-Gateway-Attempts` (not in
+  early-headers streaming mode);
   non-streaming bodies also include a `gateway` object with every attempt and its outcome.
 
 ### Anthropic adapter notes
@@ -219,6 +234,11 @@ Every error has the same body:
 | 503 | `no_provider_available` | No target callable (disabled or circuit open) |
 | 504 | `deadline_exceeded` | Profile deadline exceeded, or every tried target hit its own timeout |
 
+Inside an SSE stream errors arrive as `event: error` followed by `data: [DONE]`:
+`midstream_error` (provider or gateway failure after the first chunk), `stream_max_duration`
+(stream exceeded `GATEWAY_STREAM_MAX_S`) and, in early-headers mode, the chain errors from the
+table above with an extra `status` field.
+
 ## Endpoints
 
 | Method | Path | Auth | Purpose |
@@ -239,6 +259,9 @@ Every error has the same body:
 `gateway_upstream_duration_seconds`, `gateway_fallbacks_total`, `gateway_circuit_state`,
 `gateway_rate_limited_total`, `gateway_inflight_requests`, `gateway_llm_tokens_total`.
 `gateway_fallbacks_total` counts a fallback only when the next target is actually called.
+In early-headers streaming mode a failed chain is recorded in `gateway_http_requests_total` with
+status 200, because the status was sent before the failure; alert on
+`gateway_upstream_requests_total` outcomes instead.
 
 ## Development
 

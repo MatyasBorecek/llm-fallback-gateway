@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -53,6 +54,14 @@ def error_response(
     if rid:
         hdrs["X-Request-ID"] = rid
     return JSONResponse(body.model_dump(), status_code=status, headers=hdrs)
+
+
+def error_event_payload(exc: GatewayError, request_id: str | None) -> dict[str, Any]:
+    """The JSON error body of `exc` plus its HTTP `status`, for an in-stream `event: error`."""
+    detail = ErrorDetail(
+        type=exc.type, message=exc.message, request_id=request_id, attempts=exc.attempts
+    )
+    return {"error": {**detail.model_dump(), "status": exc.status}}
 
 
 _HTTP_TYPES = {404: "not_found", 405: "method_not_allowed"}

@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `GATEWAY_STREAM_EARLY_HEADERS` (default `false`): start the SSE response and send `: ping`
+  comments before any target answered; chain failures then arrive as `event: error` with the
+  HTTP code in `status`. Route errors (401, 403, 404, 422, 429) keep their HTTP status.
+- `GATEWAY_STREAM_MAX_S` (default `600`): maximum stream duration from request start. A longer
+  stream ends with `event: error` of type `stream_max_duration` and `[DONE]`, without charging
+  the circuit breaker.
+
 ## [0.1.0] - 2026-12
 
 ### Added

@@ -583,7 +583,7 @@
                 }
               }
             },
-            "description": "JSON completion, or an SSE stream of `chat.completion.chunk` objects ended by `data: [DONE]` when `stream` is true."
+            "description": "JSON completion, or an SSE stream of `chat.completion.chunk` objects ended by `data: [DONE]` when `stream` is true. A failure inside the stream is sent as `event: error` (types `midstream_error` and `stream_max_duration`) before `[DONE]`. With `GATEWAY_STREAM_EARLY_HEADERS` the response starts before any target answered, without `X-Gateway-*` headers, and chain failures (`all_targets_failed`, `no_provider_available`, `deadline_exceeded`, `upstream_bad_request`) arrive the same way, with their HTTP code in `status`."
           },
           "400": {
             "content": {

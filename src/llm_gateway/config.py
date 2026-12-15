@@ -151,6 +151,16 @@ class Settings(BaseSettings):
     api_keys: str = Field(default="", description="Token entries, see auth.parse_api_keys.")
     log_level: str = "INFO"
     stream_ping_s: float = Field(default=15.0, gt=0)
+    stream_early_headers: bool = Field(
+        default=False,
+        description="Streaming: send the 200 response and `: ping` comments before a target "
+        "answers. Failures then arrive as an `event: error` instead of an HTTP status.",
+    )
+    stream_max_s: float = Field(
+        default=600.0,
+        gt=0,
+        description="Streaming: maximum total duration of one stream, from request start.",
+    )
 
 
 def parse_config(data: object) -> GatewayConfig:

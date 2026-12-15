@@ -32,6 +32,7 @@ T = TypeVar("T")
 PROFILE_PREFIX = "profile:"
 SKIPPED_OUTCOMES = frozenset({"disabled", "circuit_open"})
 DEADLINE_OUTCOME = "deadline"
+STREAM_MAX_OUTCOME = "stream_max_duration"
 # A timer can fire a few ms early or late (about 15 ms on Windows); this much counts as "on time".
 TIMER_SLACK_S = 0.05
 
@@ -184,6 +185,15 @@ class Router:
             "midstream_error",
             extra={"target": t.name, "error_class": err.error_class.value, "detail": err.message},
         )
+
+    def stream_capped(self, handle: StreamHandle) -> None:
+        """Record a stream cut at the gateway's maximum duration.
+
+        The circuit is left alone: running long says nothing about the target's health.
+        """
+        t = handle.target
+        metrics.UPSTREAM_REQUESTS.labels(t.provider, t.model, STREAM_MAX_OUTCOME).inc()
+        log.warning("stream_max_duration", extra={"target": t.name})
 
     async def _run(
         self,
